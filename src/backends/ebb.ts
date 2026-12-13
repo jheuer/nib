@@ -266,6 +266,9 @@ export class EBBBackend implements PlotBackend {
    * of whether currentX/Y agrees.
    */
   async homeMachine(): Promise<void> {
+    // The recovery path: it must not depend on the reply stream being in step
+    // after whatever went wrong before it.
+    await this.ebb.resync()
     if (!this.caps.hm) {
       throw new Error(
         `HM requires EBB firmware ≥ 2.6.2 (board reports ${this.caps.firmware.join('.')}). ` +
@@ -486,6 +489,8 @@ export class EBBBackend implements PlotBackend {
     const envelope = options.envelope ?? null
     const marginMm = options.marginMm ?? 0
 
+    // Start every plot in step with the board, whatever the last one left.
+    await this.ebb.resync()
     await this.ebb.configureServo(profile.penPosUp, profile.penPosDown)
     await this.ebb.setServoTimeout(profile.servoIdleMs ?? 60_000)
     this.servoRaiseDurationMs = servoDurationMs(profile.penRateRaise ?? 75, profile.penPosUp, profile.penPosDown)

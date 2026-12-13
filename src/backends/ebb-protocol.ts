@@ -130,6 +130,8 @@ export function firmwareCapabilities(fw: readonly [number, number, number]): Ebb
 
 /** Default per-command response timeout (ms). */
 const COMMAND_TIMEOUT_MS = 3000
+/** How long {@link EbbCommands.resync} waits for stragglers after its barrier. */
+const RESYNC_QUIET_MS = 60
 
 // ─── EbbCommands class ───────────────────────────────────────────────────────
 
@@ -162,6 +164,36 @@ export class EbbCommands {
       // Transport-level timeout message; include the command for debuggability.
       const msg = err instanceof Error ? err.message : String(err)
       throw new Error(`EBB command "${cmd}" failed: ${msg}`)
+    }
+  }
+
+  /**
+   * Put the reply stream back in step with the commands.
+   *
+   * Every reply line is queued by the transport and {@link command} takes the
+   * first queued line as its answer, so a single unread line shifts every
+   * later reply by one: each command then reads its predecessor's answer, and
+   * the first one that checks its reply fails on something like
+   * `LM rejected: QM,0,0,0,0`. A reply that arrives after its read timed out
+   * leaves exactly such a line behind.
+   *
+   * A barrier: send `V`, whose reply is recognisable, and discard every line
+   * up to and including it; then drain anything that follows within a short
+   * quiet window. `V` does not touch motion, so this is safe at any time.
+   */
+  async resync(): Promise<void> {
+    let line = this.transport.readLine(COMMAND_TIMEOUT_MS)
+    await this.transport.write('V\r')
+    const deadline = Date.now() + COMMAND_TIMEOUT_MS
+    for (;;) {
+      if (/Firmware Version/i.test(await line)) break
+      const left = deadline - Date.now()
+      if (left <= 0) throw new Error('EBB resync: no reply to V')
+      line = this.transport.readLine(left)
+    }
+    for (;;) {
+      const extra = await this.transport.readLine(RESYNC_QUIET_MS).catch(() => null)
+      if (extra === null) return
     }
   }
 
@@ -244,14 +276,18 @@ export class EbbCommands {
    * Returns raw motor step counts since last EM (motor enable).
    * Requires EBB firmware ≥ 2.4.3.
    *
-   * NOTE: QS sends a data line then a separate OK line. The OK arrives as a
-   * second serial event after this call returns — callers must sleep ~200ms
-   * before sending the next command to prevent that OK from poisoning the
-   * next command's response.
+   * In legacy reply mode (the firmware default) QS answers with a data line
+   * and then a separate `OK`. The `OK` is read here, so it cannot be taken as
+   * the reply to the next command. The future-mode reply (`QS,s1,s2`) has no
+   * `OK`.
    */
   async querySteps(): Promise<{ steps1: number; steps2: number }> {
     const resp = await this.command('QS')
-    const parts = resp.split(',')
+    if (!resp.startsWith('QS')) {
+      const ok = await this.transport.readLine(COMMAND_TIMEOUT_MS).catch(() => '')
+      if (ok !== 'OK') throw new Error(`QS: expected OK after "${resp}", got "${ok}"`)
+    }
+    const parts = resp.replace(/^QS,/, '').split(',')
     return {
       steps1: parseInt(parts[0] ?? '0', 10),
       steps2: parseInt(parts[1] ?? '0', 10),
@@ -261,15 +297,31 @@ export class EbbCommands {
   /** Query motor status. Returns true if motors are moving. */
   async queryMotors(): Promise<{ moving: boolean; queueDepth: number }> {
     let resp = await this.command('QM')
-    if (resp === 'OK') resp = await this.command('QM')
+    // QM answers with one `QM,...` line and no `OK`, so a bare `OK` here is a
+    // stale reply to an earlier command, and this QM's own reply is the next
+    // line. Sending a second QM instead would leave the first one's reply
+    // queued for whatever command comes next.
+    if (resp === 'OK') resp = await this.transport.readLine(COMMAND_TIMEOUT_MS)
     const parts = resp.split(',')
     const moving = parts[2] === '1' || parts[3] === '1'
     return { moving, queueDepth: 0 }
   }
 
-  /** Emergency stop — halts all motion immediately. */
+  /**
+   * Emergency stop — halts all motion immediately.
+   *
+   * In legacy reply mode ES answers with a status line and then `OK`; both
+   * are read here, so neither is left queued for the next command. Reading
+   * them is best-effort: a board that answers differently is resynced rather
+   * than failing the stop.
+   */
   async emergencyStop(): Promise<void> {
-    await this.send('ES')
+    const resp = await this.command('ES').catch(() => null)
+    if (resp === null) return this.resync().catch(() => undefined)
+    if (resp !== 'OK' && !resp.startsWith('ES')) {
+      const ok = await this.transport.readLine(COMMAND_TIMEOUT_MS).catch(() => null)
+      if (ok !== 'OK') await this.resync().catch(() => undefined)
+    }
   }
 
   // ── Servo configuration ───────────────────────────────────────────────────
@@ -416,8 +468,6 @@ export class EbbCommands {
     if (maxSteps === 0) return
 
     const durationMs = Math.round((maxSteps / stepsPerSec) * 1000)
-    // Drain the floating OK that QS sends as a second serial event.
-    await sleep(200)
 
     const resp = await this.command(`HM,${stepsPerSec}`)
     if (!resp.startsWith('OK')) throw new Error(`HM rejected: ${resp}`)
