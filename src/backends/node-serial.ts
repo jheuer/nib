@@ -26,6 +26,12 @@ export class NodeSerialTransport implements EbbTransport {
   private stream: ReadStream | null = null
   private lineBuffer = ''
   private pendingReply: ((line: string) => void) | null = null
+  /**
+   * Lines that arrived while no read was waiting. Kept, not dropped, so that
+   * a command can read every line of a multi-line reply (QS, ES) even when
+   * the lines arrive in one chunk — the same contract as WebSerialTransport.
+   */
+  private lineQueue: string[] = []
   private draining = false
   private resumeTimer: ReturnType<typeof setInterval> | null = null
 
@@ -70,6 +76,7 @@ export class NodeSerialTransport implements EbbTransport {
     this.rFd = openSync(path, O_RDONLY | O_NOCTTY)
     this.wFd = openSync(path, O_WRONLY | O_NOCTTY)
     this.lineBuffer = ''
+    this.lineQueue = []
     this.pendingReply = null
 
     this.draining = true
@@ -93,6 +100,7 @@ export class NodeSerialTransport implements EbbTransport {
     await sleep(500)
     this.draining = false
     this.lineBuffer = ''
+    this.lineQueue = []
     this.stream?.resume()
 
     // Poll resume() — Bun pauses character-device streams between bursts
@@ -132,6 +140,8 @@ export class NodeSerialTransport implements EbbTransport {
 
   async readLine(timeoutMs: number): Promise<string> {
     this.assertOpen()
+    const queued = this.lineQueue.shift()
+    if (queued !== undefined) return queued
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.pendingReply = null
@@ -154,10 +164,13 @@ export class NodeSerialTransport implements EbbTransport {
       const next = this.lineBuffer[idx + 1]
       const skip = (c === '\r' && next === '\n') || (c === '\n' && next === '\r') ? 2 : 1
       this.lineBuffer = this.lineBuffer.slice(idx + skip)
-      if (line.length > 0 && this.pendingReply) {
+      if (line.length === 0) continue
+      if (this.pendingReply) {
         const cb = this.pendingReply
         this.pendingReply = null
         cb(line)
+      } else {
+        this.lineQueue.push(line)
       }
     }
   }
