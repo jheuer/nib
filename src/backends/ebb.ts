@@ -16,7 +16,7 @@ import type { RunJobResult } from './types.ts'
 import type { JobMetrics } from '../core/job.ts'
 import {
   EbbCommands,
-  SPEED_PENDOWN_MAX_MMS, SPEED_PENUP_MAX_MMS,
+  SPEED_PENDOWN_MAX_MMS, SPEED_PENUP_MAX_MMS, STEPS_PER_MM,
   ACCEL_MAX_MMS2,
   firmwareCapabilities, type EbbCapabilities,
 } from './ebb-protocol.ts'
@@ -50,6 +50,9 @@ export class EBBBackend implements PlotBackend {
   private penDelayUpMs = 0
   /** Extra ms to wait after lowering before beginning the stroke (pen_delay_down). */
   private penDelayDownMs = 0
+  /** The last profile handed to runMoves / configureSession / homeMachine, so
+   *  a return to the origin can be planned as an accelerated LM move. */
+  private activeProfile: ResolvedProfile | null = null
   /** Firmware capability flags, populated by `connect()`. Defaults to "nothing
    *  available" so methods that call into guarded features fail cleanly if
    *  they're (incorrectly) called before connect. */
@@ -118,18 +121,70 @@ export class EBBBackend implements PlotBackend {
 
     stderrWrite(`  [home] returning (${this.currentX.toFixed(1)}, ${this.currentY.toFixed(1)}) → (0, 0)\n`)
 
+    // By the firmware's own step count when the board can report it: exact,
+    // even when the tracked position is stale. See returnToOrigin().
+    if (this.caps.qs) {
+      await this.returnToOrigin()
+      return
+    }
+
     if (Math.abs(this.currentX) < 0.001 && Math.abs(this.currentY) < 0.001) {
       stderrWrite(`  [home] already at origin\n`)
       return
     }
 
-    // Software position tracking: move the inverse of the accumulated displacement.
-    // HM returns to mechanical home (hardwired firmware position), not QS=0.
-    // Use SM for home regardless of LM availability — it's a fail-safe return
-    // that doesn't need the extra speed and avoids depending on any profile.
+    // Software position tracking: move the inverse of the accumulated
+    // displacement. (HM would go to the same place — the step-counter zero,
+    // where the motors were enabled — but needs firmware ≥ 2.6.2.) SM is used
+    // as a fail-safe return that does not depend on any profile.
     await this.ebb.move(-this.currentX, -this.currentY, SPEED_PENUP_MAX_MMS)
     this.currentX = 0
     this.currentY = 0
+  }
+
+  /**
+   * Return to the origin by the firmware's step counters (QS), which count
+   * every step actually taken since the motors were enabled — the origin.
+   *
+   * The tracked position is only ever what was asked for: after an emergency
+   * stop it is the end of the last completed stroke rather than wherever the
+   * arm halted, and any rounding in how moves became steps accumulates in it.
+   * The step count is right in both cases, so this lands on the origin
+   * exactly, and a second pass (another pen) starts from the same point as
+   * the first.
+   *
+   * Waits for the motion queue to drain first, or QS would read a position
+   * the arm has not reached yet. The move back is an accelerated LM trapezoid
+   * at pen-up speed when LM and a profile are available, else SM at its cap.
+   */
+  private async returnToOrigin(): Promise<void> {
+    await this.waitForIdle()
+    const { steps1, steps2 } = await this.ebb.querySteps()
+    const x = (steps1 + steps2) / (2 * STEPS_PER_MM)
+    const y = (steps1 - steps2) / (2 * STEPS_PER_MM)
+    stderrWrite(`  [home] firmware count (${steps1}, ${steps2}) = (${x.toFixed(3)}, ${y.toFixed(3)}) mm\n`)
+    if (steps1 !== 0 || steps2 !== 0) {
+      const profile = this.activeProfile
+      if (this.useLm && profile) {
+        await this.lmSingleMove(-x, -y, profile, false)
+        await this.waitForIdle()
+      } else {
+        await this.ebb.move(-x, -y, SPEED_PENUP_MAX_MMS)
+      }
+    }
+    this.currentX = 0
+    this.currentY = 0
+  }
+
+  /** Poll QM until both motors are idle, up to 10 s. No-op without QM. */
+  private async waitForIdle(): Promise<void> {
+    if (!this.caps.qm) return
+    const deadline = Date.now() + 10_000
+    while (Date.now() < deadline) {
+      const { moving } = await this.ebb.queryMotors()
+      if (!moving) return
+      await sleep(20)
+    }
   }
 
   /**
@@ -260,12 +315,29 @@ export class EBBBackend implements PlotBackend {
   }
 
   /**
-   * Firmware-native home via HM. Use after a pause/ES when software position
-   * is stale — HM uses the firmware's internal step counter (the origin set
-   * when motors were enabled), so it returns to the physical origin regardless
-   * of whether currentX/Y agrees.
+   * Return to the origin by the firmware's step counter. Use after a pause/ES
+   * when software position is stale: the step counter is the origin set when
+   * the motors were enabled, so this returns there regardless of whether
+   * currentX/Y agrees.
+   *
+   * With QS and LM available and a profile known (passed here, or from an
+   * earlier plot), it is an accelerated move at pen-up speed
+   * (returnToOrigin). Otherwise it falls back to HM, which goes to the same
+   * place at a fixed rate.
    */
-  async homeMachine(): Promise<void> {
+  async homeMachine(profile?: ResolvedProfile): Promise<void> {
+    // The recovery path: it must not depend on the reply stream being in step
+    // after whatever went wrong before it.
+    await this.ebb.resync()
+    if (profile) this.activeProfile = profile
+    if (this.caps.qs && this.useLm && this.activeProfile) {
+      if (this.penIsDown) {
+        await this.ebb.penUp(this.servoRaiseDurationMs).catch(() => undefined)
+        this.penIsDown = false
+      }
+      await this.returnToOrigin()
+      return
+    }
     if (!this.caps.hm) {
       throw new Error(
         `HM requires EBB firmware ≥ 2.6.2 (board reports ${this.caps.firmware.join('.')}). ` +
@@ -290,6 +362,7 @@ export class EBBBackend implements PlotBackend {
     // SC only — no SP/S2 commands. The servo does not move during connect.
     // The first plotLiveStroke call will issue penUp before any travel,
     // guaranteeing the pen is physically up before the arm moves.
+    this.activeProfile = profile
     await this.ebb.configureServo(profile.penPosUp, profile.penPosDown)
     await this.ebb.setServoTimeout(profile.servoIdleMs ?? 60_000)
     this.servoRaiseDurationMs = servoDurationMs(profile.penRateRaise ?? 75, profile.penPosUp, profile.penPosDown)
@@ -486,6 +559,9 @@ export class EBBBackend implements PlotBackend {
     const envelope = options.envelope ?? null
     const marginMm = options.marginMm ?? 0
 
+    this.activeProfile = profile
+    // Start every plot in step with the board, whatever the last one left.
+    await this.ebb.resync()
     await this.ebb.configureServo(profile.penPosUp, profile.penPosDown)
     await this.ebb.setServoTimeout(profile.servoIdleMs ?? 60_000)
     this.servoRaiseDurationMs = servoDurationMs(profile.penRateRaise ?? 75, profile.penPosUp, profile.penPosDown)
@@ -652,6 +728,9 @@ export class EBBBackend implements PlotBackend {
       // behave correctly.
       await this.ebb.penUp(this.servoRaiseDurationMs).catch(() => undefined)
       this.penIsDown = false
+      // pen_delay_up before the arm leaves, as after every other lift: the
+      // home move otherwise starts while the pen is still rising.
+      await sleep(this.penDelayUpMs)
       await this.home()
     }
 

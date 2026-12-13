@@ -6,8 +6,9 @@
  *
  * Default behaviour:
  *   - `V`   → "EBBv13 EB Firmware Version 2.8.1"   (triggers LM path)
- *   - `QM`  → "OK" then "QM,0,0,0,0"               (motors idle)
- *   - `QS`  → "0,0"
+ *   - `QM`  → "QM,0,0,0,0"                         (motors idle)
+ *   - `QS`  → "0,0" then "OK"
+ *   - `ES`  → "0" then "OK"
  *   - `HM,*` → "OK"
  *   - anything else → "OK"
  *
@@ -90,7 +91,10 @@ export class FakeEbbTransport implements EbbTransport {
 
 function defaultResponder(cmd: string): string | string[] {
   if (cmd === 'V') return 'EBBv13_and_above EB Firmware Version 2.8.1'
-  if (cmd === 'QM' || cmd.startsWith('QM')) return ['OK', 'QM,0,0,0,0']
-  if (cmd === 'QS' || cmd.startsWith('QS')) return '0,0'
+  // Legacy-mode replies, the firmware default:
+  // https://evil-mad.github.io/EggBot/ebb.html
+  if (cmd === 'QM' || cmd.startsWith('QM')) return 'QM,0,0,0,0'
+  if (cmd === 'QS' || cmd.startsWith('QS')) return ['0,0', 'OK']
+  if (cmd === 'ES') return ['0', 'OK']
   return 'OK'
 }
