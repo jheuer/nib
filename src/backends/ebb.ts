@@ -16,7 +16,7 @@ import type { RunJobResult } from './types.ts'
 import type { JobMetrics } from '../core/job.ts'
 import {
   EbbCommands,
-  SPEED_PENDOWN_MAX_MMS, SPEED_PENUP_MAX_MMS,
+  SPEED_PENDOWN_MAX_MMS, SPEED_PENUP_MAX_MMS, STEPS_PER_MM,
   ACCEL_MAX_MMS2,
   firmwareCapabilities, type EbbCapabilities,
 } from './ebb-protocol.ts'
@@ -90,6 +90,7 @@ export class EBBBackend implements PlotBackend {
   }
 
   async moveTo(x: number, y: number, speed: number): Promise<void> {
+    ;({ x, y } = snapToSteps(x, y))
     const speedMms = percentToMms(speed, this.penIsDown)
     const dx = x - this.currentX
     const dy = y - this.currentY
@@ -312,6 +313,8 @@ export class EBBBackend implements PlotBackend {
     signal?: AbortSignal,
   ): Promise<void> {
     if (points.length < 2) return
+    // On the step lattice, as in runMoves.
+    points = points.map((p) => snapToSteps(p.x, p.y))
 
     // First stroke of the session: physically lift the pen before any travel.
     // configureSession deliberately skips SP commands so connect is silent;
@@ -508,7 +511,16 @@ export class EBBBackend implements PlotBackend {
       : rotated
     const simplifyMm = options.simplifyMm ?? 0
     const simplified = simplifyMm > 0 ? simplifyMoves(translated, simplifyMm) : translated
-    const { moves } = reorder(simplified, options.optimize ?? 0)
+    // Every target snapped to the step lattice. Each move is converted to
+    // whole steps on its own (rounded per move) while the tracked position
+    // keeps the exact millimetres, so up to half a step per axis would go
+    // missing on every move and the arm would wander from where it is told it
+    // is. With every target on the lattice each move is an exact whole number
+    // of steps, so the position and the arm never part. The snap moves a point
+    // by at most 1/160 mm.
+    const moves = reorder(simplified, options.optimize ?? 0).moves.map(
+      (m) => ({ ...m, ...snapToSteps(m.x, m.y) }),
+    )
 
     const speedDown = percentToMms(profile.speedPendown, true)
     const speedUp   = percentToMms(profile.speedPenup, false)
@@ -767,6 +779,18 @@ export async function runJobEbb(
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+
+/**
+ * The nearest point the motors can actually reach. On the AxiDraw's CoreXY
+ * drive motor 1 turns (x + y)·STEPS_PER_MM steps and motor 2
+ * (x − y)·STEPS_PER_MM, so the reachable points are where both are whole
+ * numbers.
+ */
+function snapToSteps(x: number, y: number): { x: number; y: number } {
+  const s1 = Math.round((x + y) * STEPS_PER_MM)
+  const s2 = Math.round((x - y) * STEPS_PER_MM)
+  return { x: (s1 + s2) / (2 * STEPS_PER_MM), y: (s1 - s2) / (2 * STEPS_PER_MM) }
+}
 
 /**
  * Convert an axicli-style pen rate (1–100) and position delta (0–100) to an
