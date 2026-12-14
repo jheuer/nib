@@ -103,8 +103,10 @@ describe('final pen lift', () => {
     await backend.runStrokes({ ...profile, penDelayUp }, strokes.slice(0, 2), new PlotEmitter(), undefined, {
       optimize: 0,
     })
-    // nib sends SP,0 to raise the pen; the last one is the final lift.
-    const lift = log.findLastIndex((e) => e.cmd.startsWith('SP,0'))
+    // The final lift: the last S2 to the pen-up position (SC,4), which
+    // follows every SP pen-up.
+    const upRaw = log.find((e) => e.cmd.startsWith('SC,4,'))!.cmd.split(',')[2]
+    const lift = log.findLastIndex((e) => e.cmd.startsWith(`S2,${upRaw},`))
     const home = log.findIndex((e, i) => i > lift && (e.cmd.startsWith('LM') || e.cmd.startsWith('SM') || e.cmd === 'QS'))
     expect(home).toBeGreaterThan(lift)
     expect(log[home].t - log[lift].t).toBeGreaterThanOrEqual(penDelayUp)
