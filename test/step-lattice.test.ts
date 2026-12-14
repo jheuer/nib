@@ -13,13 +13,16 @@ import { PlotEmitter } from '../src/core/events.ts'
 import { FakeEbbTransport } from './helpers/fake-ebb-transport.ts'
 
 /** A fake board that counts the steps each motor is told to take, and
- *  records where the arm is at every pen-down (nib lowers with SP,1). */
+ *  records where the arm is at every pen-down: the S2 that drives the servo
+ *  to the SC,5 position, which follows every SP pen-down. */
 function countingBoard() {
   const board = { s1: 0, s2: 0 }
   const penDowns: { s1: number; s2: number }[] = []
+  let downRaw = ''
   const transport = new FakeEbbTransport((cmd) => {
     const [op, ...a] = cmd.split(',')
-    if (op === 'SP' && a[0] === '1') penDowns.push({ ...board })
+    if (op === 'SC' && a[0] === '5') downRaw = a[1]
+    if (op === 'S2' && a[0] === downRaw) penDowns.push({ ...board })
     switch (op) {
       case 'V':  return 'EBBv13_and_above EB Firmware Version 3.0.2'
       case 'QM': return 'QM,0,0,0,0'
