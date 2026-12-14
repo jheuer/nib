@@ -34,9 +34,8 @@ const LARGE_OFFSET_WARN_MM = 20
 /**
  * Resolve pen positions for manual commands (move / home). Falls back to the
  * user's default profile, or to built-in defaults. These get written to SC,4
- * and SC,5 so the S2 force-up safety net in `penUp` actually fires — without
- * this, SP,0 can silently no-op on some firmware revisions and the pen drags
- * across the carriage move.
+ * and SC,5 so that SP, and the S2 force-up safety net in `penUp`, drive the
+ * pen to the profile's positions rather than the firmware's stale ones.
  */
 async function resolveServoDefaults(): Promise<{ penPosUp: number; penPosDown: number }> {
   try {

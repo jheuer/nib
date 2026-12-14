@@ -290,8 +290,8 @@ async function sweep(
  */
 async function setServoPos(ebb: EbbCommands, pct: number): Promise<void> {
   const raw = servoRaw(pct)
-  // S2 drives PWM directly — bypasses the SP,0/SP,1 state machine which
-  // can ignore repeated SP commands on some firmware.
+  // S2 drives PWM directly, to any position, where SP only knows the two
+  // configured ones.
   await ebb.command(`S2,${raw},4,16000,0`)
 }
 
