@@ -316,12 +316,15 @@ export class EbbCommands {
    * up position before issuing any lateral move. Use {@link penUp} when you
    * want a blocking wait included.
    *
-   * Protects against the EBB 2.8.1 firmware bug where SP,0 is silently
-   * ignored when the firmware thinks the pen is already up — the S2 command
-   * drives the servo directly and always takes effect.
+   * SP,1 raises the pen and SP,0 lowers it: SP,1 moves the servo to
+   * Servo_Min, which SC,4 sets to the pen-up position, and SP,0 to Servo_Max
+   * (SC,5, pen-down). Both SP and S2 go through the motion FIFO, and SP holds
+   * it for `durationMs`, so the S2 that follows only runs once that has
+   * elapsed. It names the same position as the SP, and is kept as a drive
+   * straight to the cached raw value.
    */
   async sendPenUp(durationMs: number): Promise<void> {
-    await this.command(`SP,0,${durationMs}`)
+    await this.command(`SP,1,${durationMs}`)
     if (this.servoConfigured) {
       await this.command(`S2,${this.servoUpRaw},4,16000,0`)
     }
@@ -330,9 +333,10 @@ export class EbbCommands {
   /**
    * Send pen-down command and S2 confirmation without sleeping. Caller must
    * wait {@link durationMs} + pen_delay_down before starting any stroke.
+   * SP,0 lowers the pen — see {@link sendPenUp}.
    */
   async sendPenDown(durationMs: number): Promise<void> {
-    await this.command(`SP,1,${durationMs}`)
+    await this.command(`SP,0,${durationMs}`)
     if (this.servoConfigured) {
       await this.command(`S2,${this.servoDownRaw},4,16000,0`)
     }

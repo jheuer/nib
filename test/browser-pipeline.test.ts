@@ -35,12 +35,12 @@ describe('nib/browser plotStrokes end-to-end', () => {
     expect(transport.countByHead('SC')).toBeGreaterThanOrEqual(2)
     // Motors enabled at least once (EM,1,1 for 1/16 microstep)
     expect(transport.findByHead('EM').some(c => c === 'EM,1,1')).toBe(true)
-    // Pen came down at least once
-    expect(transport.findByHead('SP').some(c => c.startsWith('SP,1'))).toBe(true)
+    // Pen came down at least once (SP,0 lowers)
+    expect(transport.findByHead('SP').some(c => c.startsWith('SP,0'))).toBe(true)
     // LM commands issued (LM path — firmware 2.8.1 satisfies ≥ 2.7)
     expect(transport.countByHead('LM')).toBeGreaterThanOrEqual(1)
-    // Pen lifted
-    expect(transport.findByHead('SP').some(c => c.startsWith('SP,0'))).toBe(true)
+    // Pen lifted (SP,1 raises)
+    expect(transport.findByHead('SP').some(c => c.startsWith('SP,1'))).toBe(true)
   })
 
   it('reports progress and stroke-start callbacks', async () => {
@@ -77,9 +77,9 @@ describe('nib/browser plotStrokes end-to-end', () => {
       ],
       { transport, profile: basicProfile, optimize: 0 },
     )
-    // Each real stroke triggers at least one SP,1 pen-down. Skipping one
+    // Each real stroke triggers at least one SP,0 pen-down. Skipping one
     // stroke means only one pen-down transition occurred during plotting.
-    const penDowns = transport.findByHead('SP').filter(c => c.startsWith('SP,1'))
+    const penDowns = transport.findByHead('SP').filter(c => c.startsWith('SP,0'))
     expect(penDowns.length).toBe(1)
   })
 
@@ -136,7 +136,7 @@ describe('nib/browser plot (SVG) end-to-end', () => {
     </svg>`
     const transport = new FakeEbbTransport()
     await plot(svg, { transport, profile: basicProfile, optimize: 0 })
-    const penDowns = transport.findByHead('SP').filter(c => c.startsWith('SP,1'))
+    const penDowns = transport.findByHead('SP').filter(c => c.startsWith('SP,0'))
     expect(penDowns.length).toBe(1)
   })
 })
@@ -154,6 +154,6 @@ describe('nib/browser safety guards', () => {
         envelope: { widthMm: 10, heightMm: 10 },
       },
     )).resolves.toBeUndefined()
-    expect(transport.findByHead('SP').some(c => c.startsWith('SP,0'))).toBe(true)
+    expect(transport.findByHead('SP').some(c => c.startsWith('SP,1'))).toBe(true)
   })
 })
